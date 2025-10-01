@@ -1,65 +1,64 @@
 # CometBFT Log Analyzer
 
-This tool parses CometBFT node logs and generates an interactive HTML report that summarizes consensus performance across several dimensions, including proposal propagation, execution, commit latency, block times, throughput, and consensus rounds.
+Interactive Go-based analyzer for CometBFT logs. It parses raw node output and produces an HTML dashboard that visualizes key consensus metrics such as proposal propagation, execution time, commit latency, block times, TPS, and rounds.
 
 ## Features
 
-- Extracts block-level metrics (heights, timestamps, num_txs, rounds, etc.) directly from raw CometBFT logs.
-- Computes consensus phase durations:
-  - **Propagation** time: `received proposal` → `received complete proposal block`.
-  - **Execution** time: `finalizing commit of block` → `finalized block`.
-  - **Commit** time: `executed block` (fallback to `finalized block`) → `committed state`.
-- Derives block time, TPS, max round, and transaction counts.
-- Produces an interactive Plotly dashboard (`analysis.html`) with zoom/pan, tooltips, and per-metric min/avg/max summaries.
+- **Block metrics**: extract heights, timestamps, transaction counts, consensus rounds.
+- **Consensus timings**:
+  - Propagation = `received proposal` → `received complete proposal block`.
+  - Execution = `finalizing commit of block` → `finalized block`.
+  - Commit = `executed block` (fallback to `finalized block`) → `committed state`.
+- **Derived analytics**: block time, TPS, max round per height, summary statistics.
+- **Interactive report**: generates `analysis.html` with Plotly charts that support zoom, pan, and hover tooltips. Min/avg/max stats are shown under each chart.
 
 ## Prerequisites
 
-- Go 1.21+ (or any recent Go toolchain compatible with Go modules).
-- CometBFT log file (default: `node.log` in the repository root).
-- **Millisecond precision timestamps enabled in the node logs.**
+- Go 1.21+ (or any recent Go toolchain with module support).
+- CometBFT log file (defaults to `node.log` in the project root).
+- **Millisecond-level timestamps enabled in your node logs.**
 
-  The analyzer relies on millisecond-resolution timestamps so that propagation, execution, and commit durations are accurate. If your chain does not already emit timestamps with millisecond precision, apply the upstream patches referenced below before collecting logs:
+  Propagation/Execution/Commit duration calculations depend on millisecond precision. If your chain does not emit timestamps with millisecond resolution, patch your binaries before gathering logs:
 
-  - [basechain commit c79c51b8d0cb8b30496b6eb35bbf8e346d60fbba](https://github.com/b-harvest/basechain/commit/c79c51b8d0cb8b30496b6eb35bbf8e346d60fbba)
-  - [cosmos-sdk-private commit c68ddd51a27baa37a925a41f50a063ce90b5c61e](https://github.com/b-harvest/cosmos-sdk-private/commit/c68ddd51a27baa37a925a41f50a063ce90b5c61e)
+  - [`c79c51b8d0cb8b30496b6eb35bbf8e346d60fbba`](https://github.com/b-harvest/basechain/commit/c79c51b8d0cb8b30496b6eb35bbf8e346d60fbba) (basechain)
+  - [`c68ddd51a27baa37a925a41f50a063ce90b5c61e`](https://github.com/b-harvest/cosmos-sdk-private/commit/c68ddd51a27baa37a925a41f50a063ce90b5c61e) (cosmos-sdk-private)
 
-  After patching, rebuild and restart your node(s) so that newly written logs include millisecond timestamps.
+  Rebuild and restart nodes after applying the patches to ensure newly produced logs include millisecond timestamps.
 
 ## Usage
 
-1. Ensure your log file is available locally (default name `node.log`).
+1. Place the target log file in the repository (or note its path).
 2. Run the analyzer:
 
    ```bash
    go run . -log path/to/node.log -out analysis.html
    ```
 
-   Flags:
-   - `-log`: path to the CometBFT log file (defaults to `node.log`).
-   - `-out`: path for the generated HTML report (defaults to `analysis.html`).
+   - `-log` defaults to `node.log`.
+   - `-out` defaults to `analysis.html`.
 
-3. Open the generated HTML in a browser to explore the charts. Each plot supports zooming and hovering for precise values.
+3. Open the generated HTML report in a browser to explore the charts.
 
-## Report Overview
+## Report Contents
 
-- **Consensus Pipeline Durations** (stacked bar): per-block propagation, execution, and commit time.
-- **Block Time & Transactions**: bar + line chart correlating block time with transaction counts.
+- **Consensus Pipeline Durations**: stacked bar chart of propagation, execution, and commit time per block.
+- **Block Time & Transactions**: combined bar/line chart showing block time alongside transaction counts.
 - **Transactions per Second**: line chart of TPS per block.
-- **Maximum Round by Height**: consensus round height progression.
-- Metric summary cards beneath each chart surface min/avg/max values for quick reference.
+- **Maximum Round by Height**: consensus round progression.
+- **Summary stats**: min/avg/max values displayed beneath each chart for quick inspection.
 
 ## Implementation Notes
 
-- ANSI escape sequences in logs are stripped automatically.
-- Scanner buffer is increased to accommodate large log lines.
-- If propagation, execution, or commit timestamps are missing for a block, the analyzer gracefully falls back (e.g., delta defaults to zero or derived from neighboring timestamps).
-- Generated HTML embeds Plotly via CDN—no additional assets are required.
+- ANSI escape codes in logs are automatically stripped.
+- Scanner buffer is raised to handle lengthy log lines.
+- Missing timestamps fall back gracefully (zero deltas or nearest available data).
+- Plotly is loaded from CDN—no additional assets required.
 
-## Future Ideas
+## Future Enhancements
 
-- Support multiple nodes/logs for cross-node propagation analysis.
-- Export aggregated metrics as CSV/JSON for external analytics.
-- Add CLI filters (height range, time window) to focus on specific epochs.
+- Compare multi-node logs for cross-node propagation analysis.
+- Export metrics as CSV/JSON for downstream analytics.
+- Add CLI filters (height ranges, time windows) to refine the dataset.
 
 ## License
 
