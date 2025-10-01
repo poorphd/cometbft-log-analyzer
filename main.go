@@ -1,0 +1,683 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"html/template"
+	"math"
+	"os"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type BlockMetrics struct {
+	Height            int       `json:"height"`
+	Timestamp         time.Time `json:"timestamp"`
+	NumTxs            int       `json:"num_txs"`
+	BlockTime         float64   `json:"block_time"`
+	TPS               float64   `json:"tps"`
+	MaxRound          int       `json:"max_round"`
+	Propagation       float64   `json:"propagation_time"`
+	ExecutionTime     float64   `json:"execution_time"`
+	CommitTime        float64   `json:"commit_time"`
+	ProposalReceived  time.Time `json:"-"`
+	ProposalCompleted time.Time `json:"-"`
+	FinalizingCommit  time.Time `json:"-"`
+	FinalizedTime     time.Time `json:"-"`
+	ExecutedTime      time.Time `json:"-"`
+	CommittedTime     time.Time `json:"-"`
+}
+
+type ChartPayload struct {
+	Heights     []int     `json:"heights"`
+	Timestamps  []string  `json:"timestamps"`
+	BlockTimes  []float64 `json:"block_times"`
+	NumTxs      []int     `json:"num_txs"`
+	TPS         []float64 `json:"tps"`
+	MaxRounds   []int     `json:"max_rounds"`
+	PropTimes   []float64 `json:"propagation_times"`
+	ExecTimes   []float64 `json:"execution_times"`
+	CommitTimes []float64 `json:"commit_times"`
+}
+
+type Summary struct {
+	BlockCount    int
+	AverageTime   float64
+	PeakTPS       float64
+	OverallMaxRnd int
+}
+
+type MetricStats struct {
+	Min float64
+	Max float64
+	Avg float64
+}
+
+type pageData struct {
+	ChartData      template.JS
+	Summary        Summary
+	Generated      string
+	LogPath        string
+	BlockTimeStats MetricStats
+	TxStats        MetricStats
+	TPSStats       MetricStats
+	RoundStats     MetricStats
+	PropStats      MetricStats
+	ExecStats      MetricStats
+	CommitStats    MetricStats
+}
+
+var (
+	heightRe    = regexp.MustCompile(`height=(\d+)`)
+	numTxsRe    = regexp.MustCompile(`num_txs=(\d+)`)
+	numTxsResRe = regexp.MustCompile(`num_txs_res=(\d+)`)
+	roundRe     = regexp.MustCompile(`round=(\d+)`)
+	proposalRe  = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
+	durRe       = regexp.MustCompile(`dur=([0-9.]+)`)
+	ansiRe      = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+)
+
+func main() {
+	logPath := flag.String("log", "node.log", "path to CometBFT log file")
+	outPath := flag.String("out", "analysis.html", "path to write the visualization html")
+	flag.Parse()
+
+	blocks, maxRounds, err := parseLog(*logPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to parse log: %v\n", err)
+		os.Exit(1)
+	}
+	if len(blocks) == 0 {
+		fmt.Fprintf(os.Stderr, "no block metrics found in %s\n", *logPath)
+		os.Exit(1)
+	}
+
+	computeMetrics(blocks, maxRounds)
+
+	summary := summarize(blocks)
+	blockTimeStats, txStats, tpsStats, roundStats, propStats, execStats, commitStats := metricStats(blocks)
+	chartData := buildChartPayload(blocks)
+	dataJSON, err := json.Marshal(chartData)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to marshal chart data: %v\n", err)
+		os.Exit(1)
+	}
+
+	page := pageData{
+		ChartData:      template.JS(dataJSON),
+		Summary:        summary,
+		Generated:      time.Now().Format(time.RFC3339),
+		LogPath:        *logPath,
+		BlockTimeStats: blockTimeStats,
+		TxStats:        txStats,
+		TPSStats:       tpsStats,
+		RoundStats:     roundStats,
+		PropStats:      propStats,
+		ExecStats:      execStats,
+		CommitStats:    commitStats,
+	}
+
+	if err := writeHTML(*outPath, page); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to write html: %v\n", err)
+		os.Exit(1)
+	}
+
+	fmt.Printf("Parsed %d blocks, wrote visualization to %s\n", summary.BlockCount, *outPath)
+}
+
+func parseLog(path string) ([]*BlockMetrics, map[int]int, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 1024), 1024*1024)
+
+	blocksByHeight := make(map[int]*BlockMetrics)
+	maxRounds := make(map[int]int)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		clean := ansiRe.ReplaceAllString(line, "")
+		clean = strings.TrimSpace(clean)
+		if clean == "" {
+			continue
+		}
+
+		fields := strings.Fields(clean)
+		if len(fields) < 4 {
+			continue
+		}
+
+		ts := strings.Join(fields[:3], " ")
+		timeStamp, err := time.ParseInLocation("Jan 2 15:04:05.000", ts, time.Local)
+		if err != nil {
+			// try without milliseconds
+			timeStamp, err = time.ParseInLocation("Jan 2 15:04:05", ts, time.Local)
+			if err != nil {
+				continue
+			}
+		}
+
+		message := strings.Join(fields[4:], " ")
+
+		if strings.Contains(message, "received proposal") {
+			height, ok := extractInt(proposalRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.ProposalReceived = timeStamp
+		}
+
+		if strings.Contains(message, "received complete proposal block") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.ProposalCompleted = timeStamp
+		}
+
+		if strings.Contains(message, "finalized block") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			numTxs, ok := extractInt(numTxsResRe, message)
+			if !ok {
+				numTxs, _ = extractInt(numTxsRe, message)
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.Timestamp = timeStamp
+			block.FinalizedTime = timeStamp
+			block.NumTxs = numTxs
+			if block.NumTxs < 0 {
+				block.NumTxs = 0
+			}
+		}
+
+		if strings.Contains(message, "finalizing commit of block") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.FinalizingCommit = timeStamp
+		}
+
+		if strings.Contains(message, "executed block") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.ExecutedTime = timeStamp
+		}
+
+		if strings.Contains(message, "committed state") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.CommittedTime = timeStamp
+		}
+
+		if strings.Contains(message, "Timed out") && strings.Contains(message, "step=RoundStepNewHeight") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			durVal, ok := extractFloat(durRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.BlockTime = durVal / 1000.0
+		}
+
+		if strings.Contains(message, "round=") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			roundVal, ok := extractInt(roundRe, message)
+			if !ok {
+				continue
+			}
+			if roundVal > maxRounds[height] {
+				maxRounds[height] = roundVal
+			}
+		}
+	}
+
+	if err := scanner.Err(); err != nil {
+		return nil, nil, err
+	}
+
+	var blocks []*BlockMetrics
+	for _, block := range blocksByHeight {
+		if block.Timestamp.IsZero() {
+			continue
+		}
+		blocks = append(blocks, block)
+	}
+
+	if len(blocks) == 0 {
+		return nil, nil, errors.New("no finalized blocks found")
+	}
+
+	return blocks, maxRounds, nil
+}
+
+func computeMetrics(blocks []*BlockMetrics, maxRounds map[int]int) {
+	sort.Slice(blocks, func(i, j int) bool {
+		return blocks[i].Height < blocks[j].Height
+	})
+
+	for i, block := range blocks {
+		if block.BlockTime <= 0 {
+			if i == 0 {
+				block.BlockTime = 0
+			} else {
+				prev := blocks[i-1]
+				delta := block.Timestamp.Sub(prev.Timestamp).Seconds()
+				if delta < 0 {
+					delta = 0
+				}
+				block.BlockTime = delta
+			}
+		}
+
+		if block.BlockTime > 0 {
+			block.TPS = float64(block.NumTxs) / block.BlockTime
+		} else {
+			block.TPS = 0
+		}
+
+		if !block.ProposalReceived.IsZero() && !block.ProposalCompleted.IsZero() {
+			delta := block.ProposalCompleted.Sub(block.ProposalReceived).Seconds()
+			if delta < 0 {
+				delta = 0
+			}
+			block.Propagation = delta
+		}
+
+		if !block.FinalizingCommit.IsZero() && !block.FinalizedTime.IsZero() {
+			delta := block.FinalizedTime.Sub(block.FinalizingCommit).Seconds()
+			if delta < 0 {
+				delta = 0
+			}
+			block.ExecutionTime = delta
+		}
+
+		if !block.CommittedTime.IsZero() {
+			start := block.ExecutedTime
+			if start.IsZero() {
+				start = block.FinalizedTime
+			}
+			if start.IsZero() {
+				start = block.FinalizingCommit
+			}
+			if !start.IsZero() {
+				delta := block.CommittedTime.Sub(start).Seconds()
+				if delta < 0 {
+					delta = 0
+				}
+				block.CommitTime = delta
+			}
+		}
+
+		if max, ok := maxRounds[block.Height]; ok {
+			block.MaxRound = max
+		}
+	}
+}
+
+func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
+	payload := ChartPayload{
+		Heights:     make([]int, len(blocks)),
+		Timestamps:  make([]string, len(blocks)),
+		BlockTimes:  make([]float64, len(blocks)),
+		NumTxs:      make([]int, len(blocks)),
+		TPS:         make([]float64, len(blocks)),
+		MaxRounds:   make([]int, len(blocks)),
+		PropTimes:   make([]float64, len(blocks)),
+		ExecTimes:   make([]float64, len(blocks)),
+		CommitTimes: make([]float64, len(blocks)),
+	}
+
+	for i, block := range blocks {
+		payload.Heights[i] = block.Height
+		payload.Timestamps[i] = block.Timestamp.Format("15:04:05.000")
+		payload.BlockTimes[i] = roundTo(block.BlockTime, 3)
+		payload.NumTxs[i] = block.NumTxs
+		payload.TPS[i] = roundTo(block.TPS, 3)
+		payload.MaxRounds[i] = block.MaxRound
+		payload.PropTimes[i] = roundTo(block.Propagation, 3)
+		payload.ExecTimes[i] = roundTo(block.ExecutionTime, 3)
+		payload.CommitTimes[i] = roundTo(block.CommitTime, 3)
+	}
+
+	return payload
+}
+
+func summarize(blocks []*BlockMetrics) Summary {
+	var sum float64
+	var count float64
+	var peak float64
+	var maxRound int
+
+	for i, block := range blocks {
+		if i > 0 && block.BlockTime > 0 {
+			sum += block.BlockTime
+			count++
+		}
+		if block.TPS > peak {
+			peak = block.TPS
+		}
+		if block.MaxRound > maxRound {
+			maxRound = block.MaxRound
+		}
+	}
+
+	avg := 0.0
+	if count > 0 {
+		avg = sum / count
+	}
+
+	return Summary{
+		BlockCount:    len(blocks),
+		AverageTime:   roundTo(avg, 3),
+		PeakTPS:       roundTo(peak, 3),
+		OverallMaxRnd: maxRound,
+	}
+}
+
+func metricStats(blocks []*BlockMetrics) (MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats) {
+	blockTimeVals := make([]float64, 0, len(blocks))
+	txVals := make([]float64, 0, len(blocks))
+	tpsVals := make([]float64, 0, len(blocks))
+	roundVals := make([]float64, 0, len(blocks))
+	propVals := make([]float64, 0, len(blocks))
+	execVals := make([]float64, 0, len(blocks))
+	commitVals := make([]float64, 0, len(blocks))
+
+	for _, block := range blocks {
+		blockTimeVals = append(blockTimeVals, block.BlockTime)
+		txVals = append(txVals, float64(block.NumTxs))
+		tpsVals = append(tpsVals, block.TPS)
+		roundVals = append(roundVals, float64(block.MaxRound))
+		propVals = append(propVals, block.Propagation)
+		execVals = append(execVals, block.ExecutionTime)
+		commitVals = append(commitVals, block.CommitTime)
+	}
+
+	return calcStats(blockTimeVals), calcStats(txVals), calcStats(tpsVals), calcStats(roundVals), calcStats(propVals), calcStats(execVals), calcStats(commitVals)
+}
+
+func calcStats(values []float64) MetricStats {
+	if len(values) == 0 {
+		return MetricStats{}
+	}
+
+	minVal := values[0]
+	maxVal := values[0]
+	sum := 0.0
+
+	for _, v := range values {
+		if v < minVal {
+			minVal = v
+		}
+		if v > maxVal {
+			maxVal = v
+		}
+		sum += v
+	}
+
+	avg := sum / float64(len(values))
+
+	return MetricStats{
+		Min: roundTo(minVal, 3),
+		Max: roundTo(maxVal, 3),
+		Avg: roundTo(avg, 3),
+	}
+}
+
+func roundTo(val float64, precision int) float64 {
+	factor := math.Pow10(precision)
+	return math.Round(val*factor) / factor
+}
+
+func extractInt(re *regexp.Regexp, line string) (int, bool) {
+	matches := re.FindStringSubmatch(line)
+	if len(matches) != 2 {
+		return 0, false
+	}
+	value, err := strconv.Atoi(matches[1])
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func extractFloat(re *regexp.Regexp, line string) (float64, bool) {
+	matches := re.FindStringSubmatch(line)
+	if len(matches) != 2 {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(matches[1], 64)
+	if err != nil {
+		return 0, false
+	}
+	return value, true
+}
+
+func ensureBlock(store map[int]*BlockMetrics, height int) *BlockMetrics {
+	block, ok := store[height]
+	if !ok {
+		block = &BlockMetrics{Height: height}
+		store[height] = block
+	}
+	return block
+}
+
+func writeHTML(path string, data pageData) error {
+	file, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	tmpl := template.Must(template.New("page").Parse(htmlTemplate))
+	return tmpl.Execute(file, data)
+}
+
+const htmlTemplate = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>CometBFT Log Analysis</title>
+<script src="https://cdn.plot.ly/plotly-2.32.0.min.js"></script>
+<style>
+body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 24px; background-color: #0b0d11; color: #f1f3f5; }
+h1 { font-size: 1.8rem; margin-bottom: 0.25rem; }
+p.meta { color: #adb5bd; margin-top: 0; }
+section { margin-top: 24px; }
+div.chart { width: 100%; height: 420px; margin-top: 16px; }
+summary-box { display: block; }
+ul.summary { list-style: none; padding: 12px 16px; background: rgba(255, 255, 255, 0.05); border-radius: 8px; }
+.summary li { margin: 4px 0; }
+code { color: #66d9ef; }
+.stats { margin-top: 12px; display: flex; flex-direction: column; gap: 4px; font-size: 0.9rem; color: #ced4da; }
+.stats strong { color: #f1f3f5; font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>CometBFT Log Analysis</h1>
+<p class="meta">Log file: <code>{{.LogPath}}</code> &middot; Generated: {{.Generated}}</p>
+<section>
+<ul class="summary">
+<li><strong>Blocks Parsed:</strong> {{.Summary.BlockCount}}</li>
+<li><strong>Average Block Time:</strong> {{printf "%.3f" .Summary.AverageTime}} s</li>
+<li><strong>Peak TPS:</strong> {{printf "%.3f" .Summary.PeakTPS}}</li>
+<li><strong>Overall Max Round:</strong> {{.Summary.OverallMaxRnd}}</li>
+</ul>
+</section>
+<section>
+<h2>Consensus Pipeline Durations</h2>
+<div id="chartPipeline" class="chart"></div>
+<div class="stats">
+<div><strong>Propagation:</strong> Min {{printf "%.3f" .PropStats.Min}} s · Avg {{printf "%.3f" .PropStats.Avg}} s · Max {{printf "%.3f" .PropStats.Max}} s</div>
+<div><strong>Execution:</strong> Min {{printf "%.3f" .ExecStats.Min}} s · Avg {{printf "%.3f" .ExecStats.Avg}} s · Max {{printf "%.3f" .ExecStats.Max}} s</div>
+<div><strong>Commit:</strong> Min {{printf "%.3f" .CommitStats.Min}} s · Avg {{printf "%.3f" .CommitStats.Avg}} s · Max {{printf "%.3f" .CommitStats.Max}} s</div>
+</div>
+</section>
+<section>
+<h2>Block Time &amp; Transactions</h2>
+<div id="chartBlock" class="chart"></div>
+<div class="stats">
+<div><strong>Block Time:</strong> Min {{printf "%.3f" .BlockTimeStats.Min}} s · Avg {{printf "%.3f" .BlockTimeStats.Avg}} s · Max {{printf "%.3f" .BlockTimeStats.Max}} s</div>
+<div><strong>Transactions:</strong> Min {{printf "%.0f" .TxStats.Min}} · Avg {{printf "%.1f" .TxStats.Avg}} · Max {{printf "%.0f" .TxStats.Max}}</div>
+</div>
+</section>
+<section>
+<h2>Transactions per Second</h2>
+<div id="chartTPS" class="chart"></div>
+<div class="stats">
+<div><strong>TPS:</strong> Min {{printf "%.3f" .TPSStats.Min}} · Avg {{printf "%.3f" .TPSStats.Avg}} · Max {{printf "%.3f" .TPSStats.Max}}</div>
+</div>
+</section>
+<section>
+<h2>Maximum Round by Height</h2>
+<div id="chartRound" class="chart"></div>
+<div class="stats">
+<div><strong>Max Round:</strong> Min {{printf "%.0f" .RoundStats.Min}} · Avg {{printf "%.1f" .RoundStats.Avg}} · Max {{printf "%.0f" .RoundStats.Max}}</div>
+</div>
+</section>
+<script>
+const data = {{.ChartData}};
+const config = {responsive: true, scrollZoom: true};
+const hoverTemplateTime = 'Height %{x}<br>Time %{text}<br>Value %{y}<extra></extra>';
+Plotly.newPlot('chartPipeline', [
+  {
+    x: data.heights,
+    y: data.propagation_times,
+    type: 'bar',
+    name: 'Propagation',
+    marker: {color: '#ff922b'},
+    hovertemplate: 'Height %{x}<br>Propagation %{y:.3f}s<extra></extra>'
+  },
+  {
+    x: data.heights,
+    y: data.execution_times,
+    type: 'bar',
+    name: 'Execution',
+    marker: {color: '#74c0fc'},
+    hovertemplate: 'Height %{x}<br>Execution %{y:.3f}s<extra></extra>'
+  },
+  {
+    x: data.heights,
+    y: data.commit_times,
+    type: 'bar',
+    name: 'Commit',
+    marker: {color: '#40c057'},
+    hovertemplate: 'Height %{x}<br>Commit %{y:.3f}s<extra></extra>'
+  }
+], {
+  title: 'Propagation / Execution / Commit Durations',
+  barmode: 'stack',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Seconds', rangemode: 'tozero', gridcolor: '#343a40'},
+  legend: {orientation: 'h', y: -0.2},
+  margin: {t: 60, r: 30, b: 60, l: 60}
+}, config);
+
+Plotly.newPlot('chartBlock', [
+  {
+    x: data.heights,
+    y: data.block_times,
+    text: data.timestamps,
+    type: 'bar',
+    name: 'Block Time (s)',
+    marker: {color: '#74c0fc'},
+    hovertemplate: 'Height %{x}<br>Time %{text}<br>Block %{y:.3f}s<extra></extra>'
+  },
+  {
+    x: data.heights,
+    y: data.num_txs,
+    type: 'scatter',
+    mode: 'lines+markers',
+    name: 'Transactions',
+    yaxis: 'y2',
+    line: {color: '#ffd43b'},
+    marker: {size: 6},
+    hovertemplate: 'Height %{x}<br>Txs %{y}<extra></extra>'
+  }
+], {
+  title: 'Block Time & Transaction Count',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Block Time (seconds)', rangemode: 'tozero', gridcolor: '#343a40'},
+  yaxis2: {title: 'Transactions', overlaying: 'y', side: 'right', rangemode: 'tozero'},
+  legend: {orientation: 'h', y: -0.2},
+  margin: {t: 60, r: 60, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartTPS', [
+  {
+    x: data.heights,
+    y: data.tps,
+    type: 'scatter',
+    mode: 'lines+markers',
+    line: {color: '#51cf66'},
+    marker: {size: 6},
+    hovertemplate: 'Height %{x}<br>TPS %{y:.3f}<extra></extra>'
+  }
+], {
+  title: 'Transactions per Second',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'TPS', rangemode: 'tozero', gridcolor: '#343a40'},
+  margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartRound', [
+  {
+    x: data.heights,
+    y: data.max_rounds,
+    type: 'scatter',
+    mode: 'lines+markers',
+    line: {color: '#ff8787'},
+    marker: {size: 6},
+    hovertemplate: 'Height %{x}<br>Max Round %{y}<extra></extra>'
+  }
+], {
+  title: 'Max Consensus Round by Block',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Max Round', rangemode: 'tozero', dtick: 1, gridcolor: '#343a40'},
+  margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+</script>
+</body>
+</html>
+`
