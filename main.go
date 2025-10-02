@@ -32,6 +32,7 @@ type BlockMetrics struct {
 	FinalizedTime     time.Time `json:"-"`
 	ExecutedTime      time.Time `json:"-"`
 	CommittedTime     time.Time `json:"-"`
+	NewHeightTime     time.Time `json:"-"`
 }
 
 type ChartPayload struct {
@@ -237,12 +238,8 @@ func parseLog(path string) ([]*BlockMetrics, map[int]int, error) {
 			if !ok {
 				continue
 			}
-			durVal, ok := extractFloat(durRe, message)
-			if !ok {
-				continue
-			}
 			block := ensureBlock(blocksByHeight, height)
-			block.BlockTime = durVal / 1000.0
+			block.NewHeightTime = timeStamp
 		}
 
 		if strings.Contains(message, "round=") {
@@ -285,15 +282,22 @@ func computeMetrics(blocks []*BlockMetrics, maxRounds map[int]int) {
 	})
 
 	for i, block := range blocks {
-		if block.BlockTime <= 0 {
-			if i == 0 {
-				block.BlockTime = 0
-			} else {
-				prev := blocks[i-1]
-				delta := block.Timestamp.Sub(prev.Timestamp).Seconds()
-				if delta < 0 {
-					delta = 0
+		// Calculate block time from NewHeight timestamps
+		if !block.NewHeightTime.IsZero() && i > 0 {
+			prev := blocks[i-1]
+			if !prev.NewHeightTime.IsZero() {
+				delta := block.NewHeightTime.Sub(prev.NewHeightTime).Seconds()
+				if delta > 0 {
+					block.BlockTime = delta
 				}
+			}
+		}
+
+		// Fallback: use finalized block timestamp if NewHeight not available
+		if block.BlockTime <= 0 && i > 0 {
+			prev := blocks[i-1]
+			delta := block.Timestamp.Sub(prev.Timestamp).Seconds()
+			if delta > 0 {
 				block.BlockTime = delta
 			}
 		}
