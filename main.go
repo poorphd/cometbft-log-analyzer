@@ -75,13 +75,15 @@ type pageData struct {
 }
 
 var (
-	heightRe    = regexp.MustCompile(`height=(\d+)`)
-	numTxsRe    = regexp.MustCompile(`num_txs=(\d+)`)
-	numTxsResRe = regexp.MustCompile(`num_txs_res=(\d+)`)
-	roundRe     = regexp.MustCompile(`round=(\d+)`)
-	proposalRe  = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
-	durRe       = regexp.MustCompile(`dur=([0-9.]+)`)
-	ansiRe      = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	heightRe       = regexp.MustCompile(`height=(\d+)`)
+	numTxsRe       = regexp.MustCompile(`num_txs=(\d+)`)
+	numTxsResRe    = regexp.MustCompile(`num_txs_res=(\d+)`)
+	roundRe        = regexp.MustCompile(`round=(\d+)`)
+	proposalRe     = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
+	durRe          = regexp.MustCompile(`dur=([0-9.]+)`)
+	ansiRe         = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	newFormatRe    = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
+	oldFormatDateRe = regexp.MustCompile(`^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`)
 )
 
 func main() {
@@ -153,22 +155,11 @@ func parseLog(path string) ([]*BlockMetrics, map[int]int, error) {
 			continue
 		}
 
-		fields := strings.Fields(clean)
-		if len(fields) < 4 {
+		// Parse timestamp and message
+		timeStamp, message, err := parseLogLine(clean)
+		if err != nil {
 			continue
 		}
-
-		ts := strings.Join(fields[:3], " ")
-		timeStamp, err := time.ParseInLocation("Jan 2 15:04:05.000", ts, time.Local)
-		if err != nil {
-			// try without milliseconds
-			timeStamp, err = time.ParseInLocation("Jan 2 15:04:05", ts, time.Local)
-			if err != nil {
-				continue
-			}
-		}
-
-		message := strings.Join(fields[4:], " ")
 
 		if strings.Contains(message, "received proposal") {
 			height, ok := extractInt(proposalRe, message)
@@ -484,6 +475,41 @@ func extractFloat(re *regexp.Regexp, line string) (float64, bool) {
 		return 0, false
 	}
 	return value, true
+}
+
+func parseLogLine(line string) (time.Time, string, error) {
+	// Try new format first: I[2025-10-22|10:55:11.320] message...
+	if matches := newFormatRe.FindStringSubmatch(line); len(matches) == 3 {
+		tsStr := strings.Replace(matches[1], "|", " ", 1)
+		timestamp, err := time.Parse("2006-01-02 15:04:05.000", tsStr)
+		if err != nil {
+			return time.Time{}, "", err
+		}
+		return timestamp, matches[2], nil
+	}
+
+	// Try old format: Jan 2 15:04:05.000 node0 consensus: message...
+	if oldFormatDateRe.MatchString(line) {
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			return time.Time{}, "", errors.New("invalid old format")
+		}
+
+		ts := strings.Join(fields[:3], " ")
+		timestamp, err := time.ParseInLocation("Jan 2 15:04:05.000", ts, time.Local)
+		if err != nil {
+			// try without milliseconds
+			timestamp, err = time.ParseInLocation("Jan 2 15:04:05", ts, time.Local)
+			if err != nil {
+				return time.Time{}, "", err
+			}
+		}
+
+		message := strings.Join(fields[4:], " ")
+		return timestamp, message, nil
+	}
+
+	return time.Time{}, "", errors.New("unrecognized log format")
 }
 
 func ensureBlock(store map[int]*BlockMetrics, height int) *BlockMetrics {
