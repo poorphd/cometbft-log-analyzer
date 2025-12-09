@@ -27,6 +27,11 @@ type BlockMetrics struct {
 	ExecutionTime     float64   `json:"execution_time"`
 	CommitTime        float64   `json:"commit_time"`
 	OEDuration        float64   `json:"oe_duration"`
+	EndBlockerDuration float64  `json:"endblocker_duration"`
+	MempoolSize       int       `json:"mempool_size"`
+	MempoolBytes      int64     `json:"mempool_bytes"`
+	GCPauseMS         float64   `json:"gc_pause_ms"`
+	HeapSizeMB        int       `json:"heap_size_mb"`
 	ProposalReceived  time.Time `json:"-"`
 	ProposalCompleted time.Time `json:"-"`
 	FinalizingCommit  time.Time `json:"-"`
@@ -39,16 +44,17 @@ type BlockMetrics struct {
 }
 
 type ChartPayload struct {
-	Heights      []int     `json:"heights"`
-	Timestamps   []string  `json:"timestamps"`
-	BlockTimes   []float64 `json:"block_times"`
-	NumTxs       []int     `json:"num_txs"`
-	TPS          []float64 `json:"tps"`
-	MaxRounds    []int     `json:"max_rounds"`
-	PropTimes    []float64 `json:"propagation_times"`
-	ExecTimes    []float64 `json:"execution_times"`
-	CommitTimes  []float64 `json:"commit_times"`
-	OEDurations  []float64 `json:"oe_durations"`
+	Heights            []int     `json:"heights"`
+	Timestamps         []string  `json:"timestamps"`
+	BlockTimes         []float64 `json:"block_times"`
+	NumTxs             []int     `json:"num_txs"`
+	TPS                []float64 `json:"tps"`
+	MaxRounds          []int     `json:"max_rounds"`
+	PropTimes          []float64 `json:"propagation_times"`
+	ExecTimes          []float64 `json:"execution_times"`
+	CommitTimes        []float64 `json:"commit_times"`
+	OEDurations        []float64 `json:"oe_durations"`
+	EndBlockerDurations []float64 `json:"endblocker_durations"`
 }
 
 type Summary struct {
@@ -65,29 +71,31 @@ type MetricStats struct {
 }
 
 type pageData struct {
-	ChartData      template.JS
-	Summary        Summary
-	Generated      string
-	LogPath        string
-	BlockTimeStats MetricStats
-	TxStats        MetricStats
-	TPSStats       MetricStats
-	RoundStats     MetricStats
-	PropStats      MetricStats
-	ExecStats      MetricStats
-	CommitStats    MetricStats
-	OEStats        MetricStats
+	ChartData        template.JS
+	Summary          Summary
+	Generated        string
+	LogPath          string
+	BlockTimeStats   MetricStats
+	TxStats          MetricStats
+	TPSStats         MetricStats
+	RoundStats       MetricStats
+	PropStats        MetricStats
+	ExecStats        MetricStats
+	CommitStats      MetricStats
+	OEStats          MetricStats
+	EndBlockerStats  MetricStats
 }
 
 var (
-	heightRe       = regexp.MustCompile(`height=(\d+)`)
-	numTxsRe       = regexp.MustCompile(`num_txs=(\d+)`)
-	numTxsResRe    = regexp.MustCompile(`num_txs_res=(\d+)`)
-	roundRe        = regexp.MustCompile(`round=(\d+)`)
-	proposalRe     = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
-	durRe          = regexp.MustCompile(`dur=([0-9.]+)`)
-	ansiRe         = regexp.MustCompile(`\x1b\[[0-9;]*m`)
-	newFormatRe    = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
+	heightRe        = regexp.MustCompile(`height=(\d+)`)
+	numTxsRe        = regexp.MustCompile(`num_txs=(\d+)`)
+	numTxsResRe     = regexp.MustCompile(`num_txs_res=(\d+)`)
+	roundRe         = regexp.MustCompile(`round=(\d+)`)
+	proposalRe      = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
+	durRe           = regexp.MustCompile(`dur=([0-9.]+)`)
+	endBlockerRe    = regexp.MustCompile(`duration_ms=(\d+)`)
+	ansiRe          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	newFormatRe     = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
 	oldFormatDateRe = regexp.MustCompile(`^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`)
 )
 
@@ -109,7 +117,7 @@ func main() {
 	computeMetrics(blocks, maxRounds)
 
 	summary := summarize(blocks)
-	blockTimeStats, txStats, tpsStats, roundStats, propStats, execStats, commitStats, oeStats := metricStats(blocks)
+	blockTimeStats, txStats, tpsStats, roundStats, propStats, execStats, commitStats, oeStats, endBlockerStats := metricStats(blocks)
 	chartData := buildChartPayload(blocks)
 	dataJSON, err := json.Marshal(chartData)
 	if err != nil {
@@ -118,18 +126,19 @@ func main() {
 	}
 
 	page := pageData{
-		ChartData:      template.JS(dataJSON),
-		Summary:        summary,
-		Generated:      time.Now().Format(time.RFC3339),
-		LogPath:        *logPath,
-		BlockTimeStats: blockTimeStats,
-		TxStats:        txStats,
-		TPSStats:       tpsStats,
-		RoundStats:     roundStats,
-		PropStats:      propStats,
-		ExecStats:      execStats,
-		CommitStats:    commitStats,
-		OEStats:        oeStats,
+		ChartData:        template.JS(dataJSON),
+		Summary:          summary,
+		Generated:        time.Now().Format(time.RFC3339),
+		LogPath:          *logPath,
+		BlockTimeStats:   blockTimeStats,
+		TxStats:          txStats,
+		TPSStats:         tpsStats,
+		RoundStats:       roundStats,
+		PropStats:        propStats,
+		ExecStats:        execStats,
+		CommitStats:      commitStats,
+		OEStats:          oeStats,
+		EndBlockerStats:  endBlockerStats,
 	}
 
 	if err := writeHTML(*outPath, page); err != nil {
@@ -257,6 +266,20 @@ func parseLog(path string) ([]*BlockMetrics, map[int]int, error) {
 			block.OEFinished = timeStamp
 		}
 
+		if strings.Contains(message, "EndBlocker executed") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			durationMs, ok := extractInt(endBlockerRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			// Keep as milliseconds
+			block.EndBlockerDuration = float64(durationMs)
+		}
+
 		if strings.Contains(message, "round=") {
 			height, ok := extractInt(heightRe, message)
 			if !ok {
@@ -381,16 +404,17 @@ func computeMetrics(blocks []*BlockMetrics, maxRounds map[int]int) {
 
 func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 	payload := ChartPayload{
-		Heights:      make([]int, len(blocks)),
-		Timestamps:   make([]string, len(blocks)),
-		BlockTimes:   make([]float64, len(blocks)),
-		NumTxs:       make([]int, len(blocks)),
-		TPS:          make([]float64, len(blocks)),
-		MaxRounds:    make([]int, len(blocks)),
-		PropTimes:    make([]float64, len(blocks)),
-		ExecTimes:    make([]float64, len(blocks)),
-		CommitTimes:  make([]float64, len(blocks)),
-		OEDurations:  make([]float64, len(blocks)),
+		Heights:            make([]int, len(blocks)),
+		Timestamps:         make([]string, len(blocks)),
+		BlockTimes:         make([]float64, len(blocks)),
+		NumTxs:             make([]int, len(blocks)),
+		TPS:                make([]float64, len(blocks)),
+		MaxRounds:          make([]int, len(blocks)),
+		PropTimes:          make([]float64, len(blocks)),
+		ExecTimes:          make([]float64, len(blocks)),
+		CommitTimes:        make([]float64, len(blocks)),
+		OEDurations:        make([]float64, len(blocks)),
+		EndBlockerDurations: make([]float64, len(blocks)),
 	}
 
 	for i, block := range blocks {
@@ -404,6 +428,7 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		payload.ExecTimes[i] = roundTo(block.ExecutionTime, 3)
 		payload.CommitTimes[i] = roundTo(block.CommitTime, 3)
 		payload.OEDurations[i] = roundTo(block.OEDuration, 3)
+		payload.EndBlockerDurations[i] = roundTo(block.EndBlockerDuration, 3)
 	}
 
 	return payload
@@ -441,7 +466,7 @@ func summarize(blocks []*BlockMetrics) Summary {
 	}
 }
 
-func metricStats(blocks []*BlockMetrics) (MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats) {
+func metricStats(blocks []*BlockMetrics) (MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats, MetricStats) {
 	blockTimeVals := make([]float64, 0, len(blocks))
 	txVals := make([]float64, 0, len(blocks))
 	tpsVals := make([]float64, 0, len(blocks))
@@ -450,6 +475,7 @@ func metricStats(blocks []*BlockMetrics) (MetricStats, MetricStats, MetricStats,
 	execVals := make([]float64, 0, len(blocks))
 	commitVals := make([]float64, 0, len(blocks))
 	oeVals := make([]float64, 0, len(blocks))
+	endBlockerVals := make([]float64, 0, len(blocks))
 
 	for _, block := range blocks {
 		blockTimeVals = append(blockTimeVals, block.BlockTime)
@@ -460,9 +486,10 @@ func metricStats(blocks []*BlockMetrics) (MetricStats, MetricStats, MetricStats,
 		execVals = append(execVals, block.ExecutionTime)
 		commitVals = append(commitVals, block.CommitTime)
 		oeVals = append(oeVals, block.OEDuration)
+		endBlockerVals = append(endBlockerVals, block.EndBlockerDuration)
 	}
 
-	return calcStats(blockTimeVals), calcStats(txVals), calcStats(tpsVals), calcStats(roundVals), calcStats(propVals), calcStats(execVals), calcStats(commitVals), calcStats(oeVals)
+	return calcStats(blockTimeVals), calcStats(txVals), calcStats(tpsVals), calcStats(roundVals), calcStats(propVals), calcStats(execVals), calcStats(commitVals), calcStats(oeVals), calcStats(endBlockerVals)
 }
 
 func calcStats(values []float64) MetricStats {
@@ -625,6 +652,13 @@ code { color: #66d9ef; }
 </div>
 </section>
 <section>
+<h2>EndBlocker Execution Duration</h2>
+<div id="chartEndBlocker" class="chart"></div>
+<div class="stats">
+<div><strong>EndBlocker Duration:</strong> Min {{printf "%.3f" .EndBlockerStats.Min}} ms · Avg {{printf "%.3f" .EndBlockerStats.Avg}} ms · Max {{printf "%.3f" .EndBlockerStats.Max}} ms</div>
+</div>
+</section>
+<section>
 <h2>Block Time &amp; Transactions</h2>
 <div id="chartBlock" class="chart"></div>
 <div class="stats">
@@ -775,6 +809,24 @@ Plotly.newPlot('chartOE', [
   font: {color: '#f1f3f5'},
   xaxis: {title: 'Block Height'},
   yaxis: {title: 'Seconds', rangemode: 'tozero', gridcolor: '#343a40'},
+  margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartEndBlocker', [
+  {
+    x: data.heights,
+    y: data.endblocker_durations,
+    type: 'bar',
+    marker: {color: '#f783ac'},
+    hovertemplate: 'Height %{x}<br>EndBlocker Duration %{y:.3f}ms<extra></extra>'
+  }
+], {
+  title: 'EndBlocker Execution Duration',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Milliseconds', rangemode: 'tozero', gridcolor: '#343a40'},
   margin: {t: 60, r: 30, b: 40, l: 60}
 }, config);
 </script>
