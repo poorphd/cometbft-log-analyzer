@@ -31,6 +31,7 @@ type BlockMetrics struct {
 	MempoolSize       int       `json:"mempool_size"`
 	MempoolBytes      int64     `json:"mempool_bytes"`
 	GCPauseMS         float64   `json:"gc_pause_ms"`
+	GCCount           int       `json:"gc_count"`
 	HeapSizeMB        int       `json:"heap_size_mb"`
 	ProposalReceived  time.Time `json:"-"`
 	ProposalCompleted time.Time `json:"-"`
@@ -55,6 +56,7 @@ type ChartPayload struct {
 	CommitTimes        []float64 `json:"commit_times"`
 	OEDurations        []float64 `json:"oe_durations"`
 	EndBlockerDurations []float64 `json:"endblocker_durations"`
+	GCCounts           []int     `json:"gc_counts"`
 }
 
 type Summary struct {
@@ -94,6 +96,7 @@ var (
 	proposalRe      = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
 	durRe           = regexp.MustCompile(`dur=([0-9.]+)`)
 	endBlockerRe    = regexp.MustCompile(`duration_ms=(\d+)`)
+	gcRe            = regexp.MustCompile(`^gc\s+(\d+)\s+@([0-9.]+)s\s+\d+%:\s+([0-9.]+)\+`)
 	ansiRe          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	newFormatRe     = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
 	oldFormatDateRe = regexp.MustCompile(`^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`)
@@ -115,6 +118,11 @@ func main() {
 	}
 
 	computeMetrics(blocks, maxRounds)
+
+	// Parse GC logs and associate with blocks (only for height >= 10)
+	if err := parseGCLogs(*logPath, blocks); err != nil {
+		fmt.Fprintf(os.Stderr, "warning: failed to parse GC logs: %v\n", err)
+	}
 
 	summary := summarize(blocks)
 	blockTimeStats, txStats, tpsStats, roundStats, propStats, execStats, commitStats, oeStats, endBlockerStats := metricStats(blocks)
@@ -415,6 +423,7 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		CommitTimes:        make([]float64, len(blocks)),
 		OEDurations:        make([]float64, len(blocks)),
 		EndBlockerDurations: make([]float64, len(blocks)),
+		GCCounts:           make([]int, len(blocks)),
 	}
 
 	for i, block := range blocks {
@@ -429,6 +438,7 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		payload.CommitTimes[i] = roundTo(block.CommitTime, 3)
 		payload.OEDurations[i] = roundTo(block.OEDuration, 3)
 		payload.EndBlockerDurations[i] = roundTo(block.EndBlockerDuration, 3)
+		payload.GCCounts[i] = block.GCCount
 	}
 
 	return payload
@@ -593,6 +603,92 @@ func ensureBlock(store map[int]*BlockMetrics, height int) *BlockMetrics {
 	return block
 }
 
+// parseGCLogs parses GC log lines and associates them with blocks
+// GC logs look like: gc 1 @0.006s 3%: 0.037+0.47+0.18 ms clock, ...
+// We need to extract the elapsed time (@XXXs) and map it to blocks based on their timestamps
+func parseGCLogs(path string, blocks []*BlockMetrics) error {
+	// First, sort blocks by height to ensure proper ordering
+	sort.Slice(blocks, func(i, j int) bool {
+		return blocks[i].Height < blocks[j].Height
+	})
+
+	if len(blocks) == 0 {
+		return nil
+	}
+
+	// Find the first block timestamp to use as base time
+	var baseTime time.Time
+	for _, block := range blocks {
+		if !block.Timestamp.IsZero() {
+			baseTime = block.Timestamp
+			break
+		}
+	}
+
+	if baseTime.IsZero() {
+		return errors.New("no valid block timestamps found")
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 1024), 1024*1024)
+
+	for scanner.Scan() {
+		line := scanner.Text()
+		clean := ansiRe.ReplaceAllString(line, "")
+		clean = strings.TrimSpace(clean)
+
+		// Check if this is a GC log line
+		if !strings.HasPrefix(clean, "gc ") {
+			continue
+		}
+
+		matches := gcRe.FindStringSubmatch(clean)
+		if len(matches) < 4 {
+			continue
+		}
+
+		// Extract elapsed time in seconds
+		elapsedSec, err := strconv.ParseFloat(matches[2], 64)
+		if err != nil {
+			continue
+		}
+
+		// Calculate the actual timestamp of this GC event
+		gcTime := baseTime.Add(time.Duration(elapsedSec * float64(time.Second)))
+
+		// Find which block this GC belongs to
+		// A GC belongs to a block if it occurred between the previous block's timestamp
+		// and the current block's timestamp
+		for i, block := range blocks {
+			// Skip blocks with height < 10
+			if block.Height < 10 {
+				continue
+			}
+
+			var prevTime time.Time
+			if i > 0 {
+				prevTime = blocks[i-1].Timestamp
+			} else {
+				prevTime = baseTime
+			}
+
+			// Check if GC occurred during this block
+			if !gcTime.Before(prevTime) && gcTime.Before(block.Timestamp) {
+				block.GCCount++
+				break
+			}
+		}
+	}
+
+	return scanner.Err()
+}
+
 func writeHTML(path string, data pageData) error {
 	file, err := os.Create(path)
 	if err != nil {
@@ -678,6 +774,13 @@ code { color: #66d9ef; }
 <div id="chartRound" class="chart"></div>
 <div class="stats">
 <div><strong>Max Round:</strong> Min {{printf "%.0f" .RoundStats.Min}} · Avg {{printf "%.1f" .RoundStats.Avg}} · Max {{printf "%.0f" .RoundStats.Max}}</div>
+</div>
+</section>
+<section>
+<h2>Garbage Collection Events</h2>
+<div id="chartGC" class="chart"></div>
+<div class="stats">
+<div><strong>GC Events:</strong> Count of GC events occurring during each block's processing (height >= 10 only)</div>
 </div>
 </section>
 <script>
@@ -827,6 +930,26 @@ Plotly.newPlot('chartEndBlocker', [
   font: {color: '#f1f3f5'},
   xaxis: {title: 'Block Height'},
   yaxis: {title: 'Milliseconds', rangemode: 'tozero', gridcolor: '#343a40'},
+  margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartGC', [
+  {
+    x: data.heights,
+    y: data.gc_counts,
+    type: 'scatter',
+    mode: 'lines+markers',
+    line: {color: '#ffc078'},
+    marker: {size: 6},
+    hovertemplate: 'Height %{x}<br>GC Count %{y}<extra></extra>'
+  }
+], {
+  title: 'Garbage Collection Events by Block Height',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'GC Count', rangemode: 'tozero', dtick: 1, gridcolor: '#343a40'},
   margin: {t: 60, r: 30, b: 40, l: 60}
 }, config);
 </script>
