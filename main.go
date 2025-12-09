@@ -57,6 +57,7 @@ type ChartPayload struct {
 	OEDurations        []float64 `json:"oe_durations"`
 	EndBlockerDurations []float64 `json:"endblocker_durations"`
 	GCCounts           []int     `json:"gc_counts"`
+	GCPauseTimes       []float64 `json:"gc_pause_times"`
 }
 
 type Summary struct {
@@ -96,7 +97,7 @@ var (
 	proposalRe      = regexp.MustCompile(`proposal="Proposal{(\d+)/`)
 	durRe           = regexp.MustCompile(`dur=([0-9.]+)`)
 	endBlockerRe    = regexp.MustCompile(`duration_ms=(\d+)`)
-	gcRe            = regexp.MustCompile(`^gc\s+(\d+)\s+@([0-9.]+)s\s+\d+%:\s+([0-9.]+)\+`)
+	gcRe            = regexp.MustCompile(`^gc\s+(\d+)\s+@([0-9.]+)s\s+\d+%:\s+([0-9.]+)\+([0-9.]+)\+([0-9.]+)\s+ms\s+clock`)
 	ansiRe          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	newFormatRe     = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
 	oldFormatDateRe = regexp.MustCompile(`^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`)
@@ -424,6 +425,7 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		OEDurations:        make([]float64, len(blocks)),
 		EndBlockerDurations: make([]float64, len(blocks)),
 		GCCounts:           make([]int, len(blocks)),
+		GCPauseTimes:       make([]float64, len(blocks)),
 	}
 
 	for i, block := range blocks {
@@ -439,6 +441,7 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		payload.OEDurations[i] = roundTo(block.OEDuration, 3)
 		payload.EndBlockerDurations[i] = roundTo(block.EndBlockerDuration, 3)
 		payload.GCCounts[i] = block.GCCount
+		payload.GCPauseTimes[i] = roundTo(block.GCPauseMS, 3)
 	}
 
 	return payload
@@ -649,7 +652,7 @@ func parseGCLogs(path string, blocks []*BlockMetrics) error {
 		}
 
 		matches := gcRe.FindStringSubmatch(clean)
-		if len(matches) < 4 {
+		if len(matches) < 6 {
 			continue
 		}
 
@@ -657,6 +660,16 @@ func parseGCLogs(path string, blocks []*BlockMetrics) error {
 		elapsedSec, err := strconv.ParseFloat(matches[2], 64)
 		if err != nil {
 			continue
+		}
+
+		// Extract pause time components (in milliseconds)
+		pause1, err1 := strconv.ParseFloat(matches[3], 64)
+		pause2, err2 := strconv.ParseFloat(matches[4], 64)
+		pause3, err3 := strconv.ParseFloat(matches[5], 64)
+
+		totalPause := 0.0
+		if err1 == nil && err2 == nil && err3 == nil {
+			totalPause = pause1 + pause2 + pause3
 		}
 
 		// Calculate the actual timestamp of this GC event
@@ -681,6 +694,7 @@ func parseGCLogs(path string, blocks []*BlockMetrics) error {
 			// Check if GC occurred during this block
 			if !gcTime.Before(prevTime) && gcTime.Before(block.Timestamp) {
 				block.GCCount++
+				block.GCPauseMS += totalPause
 				break
 			}
 		}
@@ -781,6 +795,13 @@ code { color: #66d9ef; }
 <div id="chartGC" class="chart"></div>
 <div class="stats">
 <div><strong>GC Events:</strong> Count of GC events occurring during each block's processing (height >= 10 only)</div>
+</div>
+</section>
+<section>
+<h2>GC Pause Time</h2>
+<div id="chartGCPause" class="chart"></div>
+<div class="stats">
+<div><strong>GC Pause Time:</strong> Total GC pause time in milliseconds during each block's processing (height >= 10 only)</div>
 </div>
 </section>
 <script>
@@ -950,6 +971,24 @@ Plotly.newPlot('chartGC', [
   font: {color: '#f1f3f5'},
   xaxis: {title: 'Block Height'},
   yaxis: {title: 'GC Count', rangemode: 'tozero', dtick: 1, gridcolor: '#343a40'},
+  margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartGCPause', [
+  {
+    x: data.heights,
+    y: data.gc_pause_times,
+    type: 'bar',
+    marker: {color: '#fd7e14'},
+    hovertemplate: 'Height %{x}<br>GC Pause Time %{y:.3f}ms<extra></extra>'
+  }
+], {
+  title: 'GC Pause Time by Block Height',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Milliseconds', rangemode: 'tozero', gridcolor: '#343a40'},
   margin: {t: 60, r: 30, b: 40, l: 60}
 }, config);
 </script>
