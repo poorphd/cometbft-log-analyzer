@@ -30,6 +30,8 @@ type BlockMetrics struct {
 	EndBlockerDuration float64  `json:"endblocker_duration"`
 	MempoolSize       int       `json:"mempool_size"`
 	MempoolBytes      int64     `json:"mempool_bytes"`
+	MempoolCount      int       `json:"mempool_count"`
+	MempoolCommittedTxs int     `json:"mempool_committed_txs"`
 	GCPauseMS         float64   `json:"gc_pause_ms"`
 	GCCount           int       `json:"gc_count"`
 	HeapSizeMB        int       `json:"heap_size_mb"`
@@ -58,6 +60,8 @@ type ChartPayload struct {
 	EndBlockerDurations []float64 `json:"endblocker_durations"`
 	GCCounts           []int     `json:"gc_counts"`
 	GCPauseTimes       []float64 `json:"gc_pause_times"`
+	MempoolCounts      []int     `json:"mempool_counts"`
+	MempoolCommittedTxs []int    `json:"mempool_committed_txs"`
 }
 
 type Summary struct {
@@ -98,6 +102,8 @@ var (
 	durRe           = regexp.MustCompile(`dur=([0-9.]+)`)
 	endBlockerRe    = regexp.MustCompile(`duration_ms=(\d+)`)
 	gcRe            = regexp.MustCompile(`^gc\s+(\d+)\s+@([0-9.]+)s\s+\d+%:\s+([0-9.]+)\+([0-9.]+)\+([0-9.]+)\s+ms\s+clock`)
+	mempoolCountRe  = regexp.MustCompile(`count=(\d+)`)
+	mempoolCommittedRe = regexp.MustCompile(`committed_txs=(\d+)`)
 	ansiRe          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 	newFormatRe     = regexp.MustCompile(`^[IWED]\[(\d{4}-\d{2}-\d{2}\|\d{2}:\d{2}:\d{2}\.\d{3})\]\s+(.*)$`)
 	oldFormatDateRe = regexp.MustCompile(`^[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}`)
@@ -289,6 +295,24 @@ func parseLog(path string) ([]*BlockMetrics, map[int]int, error) {
 			block.EndBlockerDuration = float64(durationMs)
 		}
 
+		if strings.Contains(message, "Mempool size after block") {
+			height, ok := extractInt(heightRe, message)
+			if !ok {
+				continue
+			}
+			count, ok := extractInt(mempoolCountRe, message)
+			if !ok {
+				continue
+			}
+			committedTxs, ok := extractInt(mempoolCommittedRe, message)
+			if !ok {
+				continue
+			}
+			block := ensureBlock(blocksByHeight, height)
+			block.MempoolCount = count
+			block.MempoolCommittedTxs = committedTxs
+		}
+
 		if strings.Contains(message, "round=") {
 			height, ok := extractInt(heightRe, message)
 			if !ok {
@@ -426,6 +450,8 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		EndBlockerDurations: make([]float64, len(blocks)),
 		GCCounts:           make([]int, len(blocks)),
 		GCPauseTimes:       make([]float64, len(blocks)),
+		MempoolCounts:      make([]int, len(blocks)),
+		MempoolCommittedTxs: make([]int, len(blocks)),
 	}
 
 	for i, block := range blocks {
@@ -442,6 +468,8 @@ func buildChartPayload(blocks []*BlockMetrics) ChartPayload {
 		payload.EndBlockerDurations[i] = roundTo(block.EndBlockerDuration, 3)
 		payload.GCCounts[i] = block.GCCount
 		payload.GCPauseTimes[i] = roundTo(block.GCPauseMS, 3)
+		payload.MempoolCounts[i] = block.MempoolCount
+		payload.MempoolCommittedTxs[i] = block.MempoolCommittedTxs
 	}
 
 	return payload
@@ -804,6 +832,13 @@ code { color: #66d9ef; }
 <div><strong>GC Pause Time:</strong> Total GC pause time in milliseconds during each block's processing (height >= 10 only)</div>
 </div>
 </section>
+<section>
+<h2>Mempool Status</h2>
+<div id="chartMempool" class="chart"></div>
+<div class="stats">
+<div><strong>Mempool:</strong> Count (remaining transactions) and Committed Txs per block</div>
+</div>
+</section>
 <script>
 const data = {{.ChartData}};
 const config = {responsive: true, scrollZoom: true};
@@ -990,6 +1025,35 @@ Plotly.newPlot('chartGCPause', [
   xaxis: {title: 'Block Height'},
   yaxis: {title: 'Milliseconds', rangemode: 'tozero', gridcolor: '#343a40'},
   margin: {t: 60, r: 30, b: 40, l: 60}
+}, config);
+
+Plotly.newPlot('chartMempool', [
+  {
+    x: data.heights,
+    y: data.mempool_counts,
+    type: 'bar',
+    name: 'Mempool Count',
+    marker: {color: '#91a7ff'},
+    hovertemplate: 'Height %{x}<br>Mempool Count %{y}<extra></extra>'
+  },
+  {
+    x: data.heights,
+    y: data.mempool_committed_txs,
+    type: 'bar',
+    name: 'Committed Txs',
+    marker: {color: '#4c6ef5'},
+    hovertemplate: 'Height %{x}<br>Committed Txs %{y}<extra></extra>'
+  }
+], {
+  title: 'Mempool Status',
+  barmode: 'stack',
+  paper_bgcolor: '#0b0d11',
+  plot_bgcolor: '#0b0d11',
+  font: {color: '#f1f3f5'},
+  xaxis: {title: 'Block Height'},
+  yaxis: {title: 'Transactions', rangemode: 'tozero', gridcolor: '#343a40'},
+  legend: {orientation: 'h', y: -0.2},
+  margin: {t: 60, r: 30, b: 60, l: 60}
 }, config);
 </script>
 </body>
